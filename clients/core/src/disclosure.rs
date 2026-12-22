@@ -31,8 +31,8 @@ const OFFLINE: &[&str] = &[
 fn company(vendor: &str) -> Option<&'static str> {
     Some(match vendor {
         "openrouter" => "OpenRouter",
-        "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions"
-        | "chatgpt" | "codex" => "OpenAI",
+        "openai" | "openai-responses" | "openai-realtime" | "gpt-live" | "realtime" | "openai-decisions"
+        | "decisions" | "chatgpt" | "codex" => "OpenAI",
         "anthropic" | "claude" => "Anthropic",
         "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",

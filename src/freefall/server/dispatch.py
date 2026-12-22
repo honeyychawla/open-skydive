@@ -8,7 +8,7 @@ from contextlib import suppress
 from io import BytesIO
 
 from PIL import Image
-from .. import draw
+from .. import draw, numbers
 from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
@@ -18,7 +18,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, TALKING_REASON, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -120,6 +120,10 @@ def _reported_name(name: str) -> str:
 
 
 class WireGate(SafetyGate):
+    # What a click by number lands on (Session.number_lines): the question
+    # names the button, not only its place.
+    names_target = ""
+
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
@@ -142,6 +146,7 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.finish_talking = getattr(session, "finish_talking", None)
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -177,23 +182,32 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
+        target = target or self.names_target
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         if verdict.force:
             what += f" ({verdict.reason})"  # sends again: say so, the user is the check
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        elif verdict.talking:
+            what += f" ({TALKING_REASON})"
+        s.confirming = key
+        if s.live is not None:
+            s.live.announce_confirm()
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
+        finally:
+            s.confirming = None
         await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
-        v = self.ordered_verdict(cmd, v)
+        v = self.ordered_verdict(cmd, await self.hold_for_speech(cmd, v))
         s = self.s
         await s.emit(
             "computer.safety.finished",
@@ -417,6 +431,9 @@ def client_to_session(at, frame):
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    # The element a number names (Session.number_lines): what the gate judges
+    # when no element table covers the point.
+    landing: dict | None = None
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -655,6 +672,12 @@ class SessionBrain(Brain):
         result = await super().run(task)
         await self.report_updates()
         return result
+
+    def _hit(self, x, y):
+        el = super()._hit(x, y)
+        if el is None and self.landing is not None and numbers.centre(self.landing) == (x, y):
+            return self.landing
+        return el
 
     async def raw(self, lines):
         frame = self.ring.newest()

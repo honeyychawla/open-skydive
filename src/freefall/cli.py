@@ -97,6 +97,8 @@ def _config_from_args(args) -> Config:
         "stt_language": getattr(args, "stt_language", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
+        "live_max_usd": getattr(args, "live_max_usd", None),
+        "live_idle_off_min": getattr(args, "live_idle_off_min", None),
     }
     extra = {"app_provider": args.app_provider} if getattr(args, "app_provider", None) else {}
     cfg = load_config(getattr(args, "config", None), overrides, **extra)
@@ -150,6 +152,7 @@ def _key_vendor(spec: str) -> str | None:
         "gemini-computer-use": "gemini",
         "openai-responses": "openai",
         "openai-realtime": "openai",
+        "gpt-live": "openai",
         "realtime": "openai",
         "qwen": "dashscope",
         "qwen-omni": "dashscope",
@@ -1131,6 +1134,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
+    from .safety.gate import FINISH_TALKING_S
 
     if split_spec(cfg.stt)[0] == "off":
         # public #1220: refuse before recording anything.
@@ -1151,16 +1155,34 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run freefall doctor."
         )
     first: asyncio.Future = asyncio.get_running_loop().create_future()
+    said_all = asyncio.Event()  # the user finished the sentence the job started on
+    said_all.set()
+
+    async def finish_talking() -> bool:
+        """The gate's: a risky step waits for the end of the sentence."""
+        if said_all.is_set():
+            return False
+        try:
+            async with asyncio.timeout(FINISH_TALKING_S):
+                await said_all.wait()
+        except TimeoutError:
+            pass
+        return True
+
+    if (gate := getattr(brain, "gate", None)) is not None:
+        gate.finish_talking = finish_talking
 
     def on_intent(text: str) -> None:
         out(f"voice intent: {text!r}")
         brain.task_from_partial = True
+        said_all.clear()
         if not first.done():
             first.set_result(text)
 
     def on_final(text: str) -> None:
         out(f"voice final: {text!r}")
         brain.add_utterance(text)
+        said_all.set()
 
     pipe = VoicePipeline(
         stt,
@@ -1168,6 +1190,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         partial_every_s=cfg.partial_every_s,
         on_intent=on_intent,
         on_final=on_final,
+        on_over=said_all.set,
         early=early_enabled(cfg),
     )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
@@ -1218,6 +1241,8 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
                     first.set_exception(VoiceDecisionFailed())
                 else:
                     first.set_result(None)
+        finally:
+            said_all.set()  # nobody will finish the sentence now
 
     worker = asyncio.create_task(run_pipe())
     brain._voice_task = worker  # type: ignore[attr-defined]
@@ -1557,6 +1582,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
+    serve.add_argument(
+        "--live-max-usd",
+        type=float,
+        metavar="USD",
+        help="a Live session ends at this cost, by list price (0: no limit)",
+    )
+    serve.add_argument(
+        "--live-idle-off-min",
+        type=float,
+        metavar="MIN",
+        help="a Live session ends after this long without speech (0: never)",
+    )
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.add_argument(
         "--only-named-hosted",

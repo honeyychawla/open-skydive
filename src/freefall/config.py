@@ -109,6 +109,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # and sends screen crops to the grounder.
         "live_provider",
         "grounder",
+        # ... and how much an open live session may cost.
+        "live_max_usd",
+        "live_idle_off_min",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
         "data_dir",
@@ -267,6 +270,11 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # A live session costs money while it is open. It ends by itself at this
+    # many US dollars (list prices, the live model only) and after this many
+    # minutes in which nobody spoke. 0 turns a limit off.
+    live_max_usd: float = 2.0
+    live_idle_off_min: float = 10.0
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

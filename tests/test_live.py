@@ -281,6 +281,7 @@ def test_openai_crops_cannot_outlive_their_screen(monkeypatch):
 
     async def run():
         backend = OpenAIRealtimeBackend(api_key="k")
+        backend.keep_images = 2
         full = Frame(jpeg(320, 160), 320, 160, 0)
         crop = Frame(jpeg(16, 16), 16, 16, 1, meta={"crop": [8, 8, 16, 16]})
         await backend.connect("sys", [])

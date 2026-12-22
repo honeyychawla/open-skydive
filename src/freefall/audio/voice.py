@@ -87,6 +87,8 @@ class VoicePipeline:
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # An utterance ended, whatever came of it (no words, not for us, an error).
+    on_over: Callable[[], None] | None = None
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -215,6 +217,13 @@ class VoicePipeline:
                 early.cancel()
 
     async def _final(self, pcm: bytes, rate: int, start: float, early: EarlyTranscriber | None = None) -> None:
+        try:
+            await self._judge(pcm, rate, start, early)
+        finally:
+            if self.on_over is not None:
+                self.on_over()
+
+    async def _judge(self, pcm: bytes, rate: int, start: float, early: EarlyTranscriber | None) -> None:
         t0 = time.perf_counter()
         try:
             text = await early.take() if early is not None else None

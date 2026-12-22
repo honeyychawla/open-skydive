@@ -15,7 +15,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, instant, numbers
 from ..act.events import sync_held
 from ..app_notes import AppNotes
 from ..audio import local_speech
@@ -37,7 +37,7 @@ from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
-from ..safety.gate import TypedLine
+from ..safety.gate import FINISH_TALKING_S, TypedLine, element_describe
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
@@ -255,6 +255,9 @@ def failure_note(result, message: str) -> str:
 # How long stop waits for cancelled Live tools to send their "stopped" reply.
 LIVE_TOOL_STOP_WAIT_S = 2.0
 
+# Microphone audio that still arrives this long after Live ended was Live's.
+LIVE_TAIL_S = 0.5
+
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
@@ -319,6 +322,8 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        self.live_closing = False  # Live is ending (live_stop)
+        self.live_ended_t = -1e9
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -385,6 +390,15 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        # Click by number (numbers.py): (when shown, frame size, {n: element}).
+        self.numbers: tuple[float, tuple[int, int], dict[int, dict]] | None = None
+        self.confirming = None  # id of the confirmation the user has not answered yet
+        # What a finished job reported, by task id: a voice that delegates
+        # tells the user (live/agent.py). The newest few only.
+        self.outcomes: dict[int, str] = {}
+        # The Brain and the Task of the job started last (finish_request).
+        self.job_brain = None
+        self.job_task = None
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
@@ -528,6 +542,8 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
+        if kind == 2 and (self.live_closing or self.clock.now() - self.live_ended_t < LIVE_TAIL_S):
+            return  # the client's microphone stops a moment after Live does: no push to talk
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
@@ -1095,10 +1111,28 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(
+        self,
+        text,
+        mode=None,
+        provider=None,
+        decider=None,
+        key=None,
+        user=False,
+        context=None,
+        partial=False,
+        earlier=None,
+        same_job=False,
+    ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
-        remember them. Live delegation, MCP clients and model-added tasks are not."""
+        remember them. Live delegation, MCP clients and model-added tasks are not.
+        `context`: notes for the planner that are not part of the request (what
+        was said before it); in the prompt, never in the run log. `partial`:
+        the user is still speaking; finish_request() brings the rest.
+        `earlier`: the Brain of the job before. When this one goes on from it
+        (`same_job`), what it sent, or was sending when it was stopped, still
+        counts and any further send asks; else only the same send does."""
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1113,12 +1147,12 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if routine is None and key is None and provider is None and not partial:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
-            intent = instant.match(
+            intent = self.number_intent(text) or instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
@@ -1143,6 +1177,15 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
+        for note in context or ():
+            b.hints.append(note)
+            b.private_hints.append(note)
+        b.task_from_partial = bool(partial)
+        if earlier is not None and same_job:
+            b.carry_sends(earlier)
+        elif earlier is not None:
+            b.recall_sends(earlier)
+        self.job_brain, self.job_task = b, t
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
@@ -1182,6 +1225,77 @@ class Session:
         if self.frames_held is not None:
             return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
         return "held: waiting for a fresh frame after the app resumed sending the screen"
+
+    def finish_request(self, task_id, text) -> bool:
+        """The rest of a request whose job started on its first half. False
+        when that job is over, or has said "done" and is only being checked
+        (it reads nothing new then): the caller decides what is left to do."""
+        b, t = self.job_brain, self.job_task
+        if b is None or t is None or t.id != task_id or self.current != task_id or self.job is None or self.job.done():
+            return False
+        if getattr(b, "_done_summary", None) is not None:
+            return False
+        self.tasks.rename(task_id, text)
+        t.title = text  # what plan() runs, when it has not started yet
+        if getattr(b, "task", None):
+            b.add_utterance(text)
+        return True
+
+    def running_request(self) -> str | None:
+        """The planner job that is running, as a note for the one that replaces it."""
+        if self.current is None or self.job is None or self.job.done():
+            return None
+        t = self.tasks.get(self.current)
+        if t is None:
+            return None
+        # An instant command has no Brain of its own here: never name the
+        # steps of an older job as this one's.
+        b = self.job_brain if self.job_task is not None and self.job_task.id == self.current else None
+        steps = "; ".join((b.confirmed if b is not None else [])[-8:])[:700]
+        now = getattr(b, "in_flight", None)
+        maybe = (
+            f" This one was on its way and may have run too, so look before you repeat it: {now[0][:200]}."
+            if now
+            else ""
+        )
+        return (
+            f"The user said this while you were still working on an earlier request: {t.title[:300]!r}. "
+            f"Steps of it that already ran: {steps or 'none'}.{maybe} Never repeat a step that ran. If the new words correct "
+            "or add to it, do it their way; if they are a separate request, do that, then finish the earlier one."
+        )
+
+    @staticmethod
+    def start_error_code(exc) -> str:
+        return "missing_key" if isinstance(exc, MissingKey) else "live"
+
+    def deny_pending(self) -> None:
+        """The user said no to the confirmation on screen."""
+        if self.confirming is not None:
+            self.resolve(self.confirming, False)
+
+    def user_talking(self) -> bool:
+        """The user is in the middle of speaking: to Live, or with the talk
+        keys held (or just released and not transcribed yet)."""
+        if self.live is not None:
+            return self.live.user_talking()
+        return bool(self.audio) or (self.transcription is not None and not self.transcription.done())
+
+    async def finish_talking(self) -> bool:
+        """The gate asks this before anything it would confirm (gate.py
+        `hold_for_speech`): wait until the user stops speaking, for at most
+        FINISH_TALKING_S. True when they were speaking."""
+        if not self.user_talking():
+            return False
+        until, quiet = time.monotonic() + FINISH_TALKING_S, None
+        while (now := time.monotonic()) < until:
+            await asyncio.sleep(0.05)
+            if self.user_talking():
+                quiet = None
+            elif quiet is None:
+                quiet = now
+            elif now - quiet >= 0.3:
+                break
+        return True
 
     async def fresh(self, *, allow_held=False):
         while True:
@@ -1255,11 +1369,13 @@ class Session:
                     self.planning = None
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
+                self.keep_outcome(t, " ".join(b.said[-2:]) or result.summary)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 said = " ".join(b.said[-2:])
                 outcome = result.summary or said or result.status
+                self.keep_outcome(t, said if result.status == "asked" and said else outcome)
                 if result.status != "done":
                     outcome = (
                         f"not finished ({result.status}); {outcome}"
@@ -1304,6 +1420,11 @@ class Session:
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
+
+    def keep_outcome(self, t, text) -> None:
+        self.outcomes[t.id] = (text or "")[:900]
+        while len(self.outcomes) > 8:
+            self.outcomes.pop(next(iter(self.outcomes)))
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -1352,6 +1473,67 @@ class Session:
         p = self.request_pointer
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
 
+    # ------------------------------------------------------- click by number
+    def numbers_shown(self) -> bool:
+        return self.numbers is not None and self.clock.now() - self.numbers[0] <= numbers.SHOWN_S
+
+    def number_intent(self, text):
+        if "numbers" not in self.capabilities:
+            return None  # a client that cannot show them: the request goes to the model
+        ask = numbers.match(text, shown=self.numbers_shown())
+        return instant.Intent("number", text=ask.what, count=ask.n) if ask else None
+
+    async def screen_elements(self, frame) -> list[dict]:
+        """What can be clicked in the app in front, in `frame` pixels: the
+        client's element table in Private mode, else its accessibility tree."""
+        if self.target_app and not self.local and self.elements.received:
+            table = await self.elements.wait_for(frame.seq, frame.width, frame.height, 0.6)
+            return list(table.elements.values()) if table else []
+        if "ax.query" not in self.capabilities:
+            return []
+        found = await self.ax_query() or []
+        size = self.ax_frame
+        if isinstance(size, list) and len(size) == 2 and size != [frame.width, frame.height]:
+            raise instant.InstantError("The screen changed just now. Say “show numbers” again.")
+        return found
+
+    async def hide_numbers(self) -> None:
+        if self.numbers is not None:
+            self.numbers = None
+            await self.emit("ink.draw", shape="badges", params={"items": []}, ttl_ms=0)
+
+    async def number_lines(self, intent, b, frame) -> list[str]:
+        """Show or hide the numbers (no lines), or the line for one of them."""
+        if intent.text == "hide":
+            await self.hide_numbers()
+            return []
+        if intent.text == "show":
+            found = numbers.number(await self.screen_elements(frame), frame.width, frame.height)
+            if not found:
+                raise instant.InstantError(
+                    "No buttons to number here: this app does not tell Freefall its buttons, or needs Accessibility."
+                )
+            self.numbers = (self.clock.now(), (frame.width, frame.height), found)
+            items = [[el["x"], el["y"], str(n)] for n, el in found.items()]
+            await self.emit("ink.draw", shape="badges", params={"items": items}, ttl_ms=int(numbers.SHOWN_S * 1000))
+            return []
+        shown, self.numbers = self.numbers, None  # one choice per look: the screen moves on
+        el = shown[2].get(intent.count) if shown else None
+        await self.emit("ink.draw", shape="badges", params={"items": []}, ttl_ms=0)
+        if el is None:
+            raise instant.InstantError(f"There is no number {intent.count}. Say “show numbers” to see them.")
+        now = None
+        if shown[1] == (frame.width, frame.height):
+            now = numbers.find_again(el, await self.screen_elements(frame))
+        if now is None:
+            raise instant.InstantError(f"Number {intent.count} moved or changed. Say “show numbers” again.")
+        b.landing = now  # the gate judges the element by its name, as for any click
+        b.gate.names_target = element_describe(now)
+        x, y = numbers.centre(now)
+        return [
+            f"double {x} {y}" if intent.text == "double" else f"click {x} {y}" + (" right" * (intent.text == "right"))
+        ]
+
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
@@ -1367,9 +1549,13 @@ class Session:
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                if intent.kind == "number":
+                    lines = await self.number_lines(intent, b, frame)
+                else:
+                    lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
-                await b.raw(lines)
+                if lines:
+                    await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
                 # A scroll the client accepted can still move nothing (the
@@ -1497,6 +1683,10 @@ class Session:
             backend = None
             try:
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
+                if getattr(backend, "delegates", False) is True:
+                    # The planner does all the work: say now that its key is
+                    # missing, not after the first request.
+                    self.require_key(cfg.provider)
                 grounder = None
                 if cfg.grounder:
                     try:
@@ -1513,7 +1703,8 @@ class Session:
             except Exception as exc:
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
-                reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                plain = isinstance(exc, MissingKey)  # already a sentence for the user
+                reason = " ".join(redact(str(exc) if plain else f"{type(exc).__name__}: {exc}").split())[:300]
                 first_reason = first_reason or reason
                 print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
                 if backend is not None:
@@ -1534,19 +1725,35 @@ class Session:
         if not self.turn_busy():
             await self.label("Listening")
 
-    async def live_stop(self, notify=True, *, disconnected=False):
+    async def live_cost(self, agent):
+        """What the session costs so far, for a client that shows it."""
+        if self.live is agent and "live.cost" in self.capabilities:
+            await self.emit(
+                "live.state",
+                on=True,
+                provider=agent.backend.name,
+                fps=agent.backend.max_fps,
+                audio_rate=24000,
+                cost_usd=round(agent.cost_usd(), 4),
+                minutes=round(agent.minutes(), 2),
+            )
+
+    async def live_stop(self, notify=True, *, disconnected=False, reason=None):
         agent, self.live = self.live, None
         if agent is None:
             return
         starts = self.live_starts
+        self.live_closing = True
         try:
             await agent.close()
         finally:
+            self.live_closing = False
+            self.live_ended_t = self.clock.now()
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             if notify and self.live is None and self.live_starts == starts:
-                detail = {"error": "live session closed"} if disconnected else {}
+                detail = {"error": reason or "live session closed"} if disconnected or reason else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
     async def ax_query(self):
@@ -1676,6 +1883,8 @@ class Session:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
+                if notify:  # not when a correction replaces the job (LiveAgent._delegate)
+                    self.live.forget_requests()
             self.fresh_after = self.clock.now()
             for job in (self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():

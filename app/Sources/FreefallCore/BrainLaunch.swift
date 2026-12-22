@@ -65,15 +65,16 @@ public enum BrainLaunch {
     /// The accounts handed to the brain the app starts: the selected
     /// provider's key, the Live model's key, and the OpenAI key, which the
     /// brain uses for push-to-talk speech-to-text and the safety checker (it
-    /// falls back to an offline checker without one). Other saved keys stay
-    /// in the Keychain.
-    public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
+    /// falls back to an offline checker without one). A checker picked in
+    /// Settings adds its own key. Other saved keys stay in the Keychain.
+    public static func brainKeyAccounts(provider name: String, liveProvider: String, checker: String = "") -> [String] {
         let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
         let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY", "gemini-duplex": "GEMINI_API_KEY",
-                       "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
+                       "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY", "gpt-live": "OPENAI_API_KEY",
                        "openai": "OPENAI_API_KEY"][liveVendor]
         var out: [String] = []
-        for a in [provider(named: name).keyAccount, liveKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
+        let checkerKey = LiveChoices.checker(checker).keyAccount
+        for a in [provider(named: name).keyAccount, liveKey, checkerKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
             out.append(a)
         }
         return out

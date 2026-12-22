@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "live.cost", "numbers"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -461,7 +461,7 @@
       "x-events": ["ink.draw"], "x-direction": "brain-to-client", "x-swift": "InkDraw",
       "type": "object", "required": ["shape", "params"], "additionalProperties": false,
       "properties": {
-        "shape": {"enum": ["circle", "rect", "arrow", "line", "text", "clear"]},
+        "shape": {"enum": ["circle", "rect", "arrow", "line", "text", "clear", "badges"], "description": "badges (capability `numbers`): params.items = [[x, y, text], ...], small labels at the top left of elements. A new set replaces the last one; an empty one removes it."},
         "params": {"type": "object"},
         "color": {"type": "string"},
         "ttl_ms": {"type": "integer", "minimum": 0}
@@ -513,6 +513,8 @@
         "provider": {"type": ["string", "null"]},
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
+        "cost_usd": {"type": "number", "minimum": 0, "description": "What this live session has cost so far, by list price: the live model only. Sent every few seconds to a client with the capability `live.cost`."},
+        "minutes": {"type": "number", "minimum": 0},
         "error": {"type": "string"}
       },
       "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}]

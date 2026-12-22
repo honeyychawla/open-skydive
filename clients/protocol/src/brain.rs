@@ -543,6 +543,8 @@ pub enum InkShape {
     Line,
     Text,
     Clear,
+    /// Numbers on elements (capability `numbers`): params.items = [[x, y, text], ...].
+    Badges,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -566,6 +568,11 @@ pub struct LiveState {
     pub fps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_rate: Option<u32>,
+    /// What the session has cost so far (capability `live.cost`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

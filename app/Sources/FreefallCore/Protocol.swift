@@ -141,7 +141,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "gpt-live", "openai-realtime", "realtime", "openai"]
 
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?) -> String {
@@ -227,7 +227,21 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var on: Bool
     public var provider: String?
     public var fps: Double?
+    /// What the session has cost so far by list price, the live model only
+    /// (capability `live.cost`), and its minutes.
+    public var cost_usd: Double?
+    public var minutes: Double?
     public var error: String?
+
+    public init(on: Bool, provider: String? = nil, fps: Double? = nil, costUSD: Double? = nil,
+                minutes: Double? = nil, error: String? = nil) {
+        self.on = on
+        self.provider = provider
+        self.fps = fps
+        self.cost_usd = costUSD
+        self.minutes = minutes
+        self.error = error
+    }
 }
 
 public struct LiveTranscript: Codable, Equatable, Sendable {
@@ -599,7 +613,7 @@ public struct ConfirmRequest: Codable, Equatable, Sendable {
 }
 
 public struct InkDraw: Codable, Equatable, Sendable {
-    public var shape: String  // circle | rect | arrow | line | text | clear
+    public var shape: String  // circle | rect | arrow | line | text | clear | badges
     public var params: JSONValue
     public var color: String?
     public var ttl_ms: Int?

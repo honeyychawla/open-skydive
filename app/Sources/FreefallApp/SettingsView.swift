@@ -132,7 +132,7 @@ struct SettingsView: View {
             Stepper(value: $state.countdown, in: 1...10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
-                    Text("How long a confirmation waits. If you don't choose Now, Freefall does not do it.").font(T.callout).foregroundStyle(P.ink2)
+                    Text("How long a confirmation waits (30 s in Live). If you don't choose Now, Freefall does not do it.").font(T.callout).foregroundStyle(P.ink2)
                 }
             }
             Toggle(isOn: $state.driveConsent) {
@@ -210,6 +210,14 @@ struct SettingsView: View {
     var models: some View {
         Form {
             brainSection
+            Section(header: FormHeader("Safety check")) {
+                Picker("Who judges risky steps", selection: Binding(get: { state.safetyChecker }, set: { state.setSafetyChecker($0) })) {
+                    ForEach(LiveChoices.checkers) { Text($0.name).tag($0.id) }
+                }
+                choiceNote(LiveChoices.checker(state.safetyChecker))
+                Text("Freefall's own rules come on top: a button named Send, Delete or Pay always asks, whatever this check says.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
             Section(header: FormHeader("API keys")) {
                 Picker("Key", selection: $keyAccount) {
                     ForEach(BrainLaunch.keyAccounts, id: \.self) { Text($0).font(T.mono) }
@@ -350,6 +358,53 @@ struct SettingsView: View {
         }
     }
 
+    func choiceNote(_ choice: LiveChoices.Choice) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(choice.note).font(T.callout).foregroundStyle(P.ink2)
+            if let missing = LiveChoices.missingKeyNote(choice, hasKey: { KeychainStore.has(account: $0) }) {
+                Text(missing).font(T.callout).foregroundStyle(P.cutaway)
+            }
+        }
+    }
+
+    var liveSection: some View {
+        Section(header: FormHeader("Live")) {
+            Picker("Who you talk to", selection: Binding(get: { state.liveProvider }, set: { state.setLiveProvider($0) })) {
+                ForEach(LiveChoices.voices) { Text($0.name).tag($0.id) }
+                if LiveChoices.voice(state.liveProvider) == nil {
+                    Text(state.liveProvider).tag(state.liveProvider)  // set by hand
+                }
+            }
+            if let choice = LiveChoices.voice(state.liveProvider) { choiceNote(choice) }
+            if !state.voiceOn {
+                Text("Turn on Speak replies below to hear it. Until then you read what it says.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
+            Stepper(value: $state.liveMaxUSD, in: LiveChoices.maxUSDRange, step: 0.5) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Spending limit"); Spacer()
+                        Text(state.liveMaxUSD > 0 ? String(format: "$%.2f", state.liveMaxUSD) : "Off")
+                            .font(T.mono.monospacedDigit()).foregroundStyle(P.ink2)
+                    }
+                    Text("One Live session ends at this cost, by list price. Your own model and the safety check are billed separately. A change counts from the next session.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
+            .onChange(of: state.liveMaxUSD) { _, _ in state.liveLimitsChanged() }
+            Stepper(value: $state.liveIdleMinutes, in: LiveChoices.idleRange, step: 5) {
+                HStack {
+                    Text("Ends after silence"); Spacer()
+                    Text(state.liveIdleMinutes > 0 ? "\(state.liveIdleMinutes) min" : "Off")
+                        .font(T.mono.monospacedDigit()).foregroundStyle(P.ink2)
+                }
+            }
+            .onChange(of: state.liveIdleMinutes) { _, _ in state.liveLimitsChanged() }
+            Text("Use headphones if it answers itself: without them the microphone also hears Freefall's voice.")
+                .font(T.callout).foregroundStyle(P.ink2)
+        }
+    }
+
     @ViewState var microphoneList: [AudioInputDevice] = []
 
     var voice: some View {
@@ -390,6 +445,7 @@ struct SettingsView: View {
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             SpeechRecognitionSection(state: state)
+            liveSection
             Section(header: FormHeader("Spoken replies")) {
                 Toggle(isOn: $state.voiceOn) {
                     VStack(alignment: .leading, spacing: 2) {

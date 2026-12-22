@@ -43,6 +43,15 @@ from urllib.parse import urljoin, urlsplit
 # The public repo the releases come from. scripts/export_public.py rewrites
 # it to the repo named by --repo-url.
 FEED_REPO = "walidboulanouar/freefall"
+# This tree has changes the releases of FEED_REPO do not have (CHANGES.md).
+# Installing one of them would silently take those changes away, so a check
+# against that feed asks nobody and says why. Set it to False together with
+# your own FEED_REPO and update_keys.json when you publish releases yourself.
+CUSTOM_BUILD = True
+CUSTOM_BUILD_NOTE = (
+    "This is a custom build of Freefall, so it does not update from the original project: that would remove "
+    "what was added here. To update, get the new source and build it again."
+)
 USER_AGENT = "Freefall-update-check"
 TIMEOUT = 10.0  # seconds per connect and per read
 MANIFEST_NAME = "freefall-update.json"
@@ -412,6 +421,9 @@ def check(
     Returns a JSON-able dict with `status`: available | up_to_date | no_key |
     no_build. Raises UpdateError for anything refused or failed."""
     feed = feed or default_feed()
+    if CUSTOM_BUILD and feed == Feed():
+        platform = platform or platform_id()
+        return {"status": "no_key", "current": current_version, "platform": platform, "message": CUSTOM_BUILD_NOTE}
     current = parse_version(current_version)
     platform = platform or platform_id()
     base = {"current": current_version, "platform": platform, "releases_url": feed.releases_page}

@@ -111,3 +111,28 @@ def test_a_failed_and_an_empty_transcript_is_a_failure_not_silence(tmp_path, mon
             await asyncio.gather(brain._voice_task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["error", "empty", "not addressed"])
+def test_an_utterance_that_leads_nowhere_still_ends(failure):
+    """The gate holds risky steps until the sentence is over; it must hear
+    about the end when there is no final transcript too."""
+    from freefall.audio.voice import VoicePipeline
+
+    class STT:
+        name = "fake:x"
+
+        async def transcribe(self, pcm, rate):
+            if failure == "error":
+                raise RuntimeError("down")
+            return "" if failure == "empty" else "hello there"
+
+    class No:
+        async def decide(self, questions, **kw):
+            return []
+
+    over = []
+    pipe = VoicePipeline(STT(), No(), on_over=lambda: over.append(1))
+    pipe._fired = False
+    asyncio.run(pipe._final(b"\0\0" * 2400, 24000, 0.0))
+    assert over == [1]

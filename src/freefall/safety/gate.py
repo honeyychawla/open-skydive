@@ -59,7 +59,7 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
@@ -1826,6 +1826,15 @@ class Verdict:
     # Asks even with confirmations off: the brain's own check that a later
     # turn is about to send a message again (public #95).
     force: bool = False
+    # Decided while the user was still speaking: asks even with confirmations
+    # off, since the rest of the sentence may have changed it.
+    talking: bool = False
+
+
+TALKING_REASON = "decided while you were still talking"
+# How long a risky step waits for the user to finish their sentence. After
+# that it asks anyway: a noisy room must not hold a job for good.
+FINISH_TALKING_S = 10.0
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1884,6 +1893,9 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        # Set by a caller that knows when the user speaks (server/session.py,
+        # cli.py): waits until they finished, True when they were speaking.
+        self.finish_talking: Callable[[], Awaitable[bool]] | None = None
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -2238,7 +2250,7 @@ class SafetyGate:
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
 
-    def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+    def ordered_verdict(self, cmd: Command, v: Verdict, confirmations: bool | None = None) -> Verdict:
         # Assessments run concurrently; this runs in command order. A line
         # assessed before earlier holds ran is checked again against the keys
         # held now, so `hold cmd` then `press delete` asks like `press
@@ -2259,7 +2271,8 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
-        if v.action == "confirm" and not self.confirmations and not v.force:
+        asks = self.confirmations if confirmations is None else confirmations
+        if v.action == "confirm" and not asks and not v.force and not v.talking:
             closes = self.closes(cmd)
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
@@ -2321,9 +2334,21 @@ class SafetyGate:
                         return f"{CLOSE_REASON}: {'+'.join(sorted(chord))}"
         return None
 
+    async def hold_for_speech(self, cmd: Command, v: Verdict) -> Verdict:
+        """Safe steps may start while the user is still speaking; a step that
+        sends, deletes, pays or closes never does. It waits for the end of the
+        sentence, and then always asks: "email it to Ana ... no, to Ben" must
+        not send the first half, whatever the confirmation setting says."""
+        if self.finish_talking is None or not self.live or v.action == "deny" or v.talking:
+            return v
+        asks = v if v.action == "confirm" else self.ordered_verdict(cmd, v, confirmations=True)
+        if asks.action != "confirm" or not await self.finish_talking():
+            return v
+        return replace(asks, talking=True)
+
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
-        v = self.ordered_verdict(cmd, v)
+        v = self.ordered_verdict(cmd, await self.hold_for_speech(cmd, v))
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:

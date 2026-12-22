@@ -105,6 +105,11 @@ class TaskStore:
         self.log("task_done", "", task_id)
         return self.get(task_id)
 
+    def rename(self, task_id: int, title: str) -> None:
+        """The user finished a sentence whose first half was the title."""
+        with self.db:
+            self.db.execute("UPDATE tasks SET title = ? WHERE id = ?", (title, task_id))
+
     def get(self, task_id: int) -> Task | None:
         r = self.db.execute("SELECT id, title, status FROM tasks WHERE id=?", (task_id,)).fetchone()
         return self._row(r) if r else None

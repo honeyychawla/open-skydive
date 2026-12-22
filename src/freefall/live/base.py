@@ -30,8 +30,35 @@ PRICES: dict[str, dict[str, float]] = {
 }
 # $ per session minute for models billed by time (paid tier, 2026-12-17):
 # gemini-live-duplex-1 is $0.09 audio + $0.015 for 1 fps video.
-PER_MINUTE: dict[str, float] = {"gemini-live-duplex-1": 0.105}
+# GPT-Live is $0.05 per active audio minute (developers.openai.com pricing,
+# 2026-12-22); the planner it hands the work to is billed on its own.
+PER_MINUTE: dict[str, float] = {"gemini-live-duplex-1": 0.105, "gpt-live-1": 0.05, "gpt-live-1.2": 0.05}
 DECISIONS_PER_M_INPUT = 0.10  # OpenAI Decisions API, output free
+
+
+def priced_as(model: str) -> str:
+    """The model whose token prices count for `model`: itself, or for one
+    this list does not know yet the dearest of the same maker, so that a
+    spending limit still works."""
+    if model in PRICES or model in PER_MINUTE:
+        return model
+    maker = model.partition("-")[0]
+    family = [m for m in PRICES if m.partition("-")[0] == maker] or list(PRICES)
+    return max(family, key=lambda m: PRICES[m]["in_audio"])
+
+
+def per_minute(model: str) -> float:
+    """$ per session minute; 0 for models billed by token. A newer model of a
+    family billed by time counts at the family's highest known price, so a
+    spending limit still works."""
+    if model in PER_MINUTE:
+        return PER_MINUTE[model]
+    for family in ("gpt-live-", "gemini-live-duplex-"):
+        if model.startswith(family):
+            return max(v for k, v in PER_MINUTE.items() if k.startswith(family))
+    return 0.0
+
+
 STT_PER_MIN = {"gpt-4o-mini-transcribe": 0.003, "gpt-4o-transcribe": 0.006}
 
 
@@ -64,7 +91,7 @@ class LiveEvent:
     """One thing that happened in the live session.
 
     kind: transcript_in | transcript_out | audio_out | tool_call | tool_cancel |
-          interrupted | activity | turn_complete | usage | error | closed
+          delegate | interrupted | activity | turn_complete | usage | error | closed
     """
 
     kind: str
@@ -84,8 +111,15 @@ class LiveBackend(Protocol):
     max_fps: float  # frames per second the provider accepts
     # Optional `burst_fps`: changed frames per second for `LiveAgent.burst_s`
     # after an act (default max_fps); never above what the provider accepts.
+    # Optional `crop_fps`: updates per second that carry only changed regions
+    # (needs `prefers_crops`), and `send_regions(parts)` to send the regions of
+    # one moment together.
     audio_rate: int  # PCM16 sample rate the provider wants (we resample if needed)
     prefers_crops: bool  # each image is a separate, costly item: send changed regions
+
+    # Optional, for a voice that hands the work to the planner (gpt_live.py):
+    # `delegates = True`, `sees_screen = False`, `billed_minutes`, and
+    # `think(text, id)` / `tell(text, id)` to inform it.
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None: ...
     async def send_audio(self, pcm: bytes, rate: int) -> None: ...

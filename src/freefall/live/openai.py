@@ -49,8 +49,14 @@ class OpenAIRealtimeBackend:
     # faster so the model sees the result; keep_images bounds what stays billed.
     burst_fps = 2.5
     audio_rate = 24_000
+    # Changed regions while the user speaks or the agent acts: a few percent
+    # of a screen each, so they may go out faster than whole screens.
+    crop_fps = 3.0
     prefers_crops = True
-    keep_images = 2
+    # Images kept in the conversation: one whole screen, then its updates.
+    # A fresh whole screen follows once the updates add up to one
+    # (`_crop_area`), so a reply bills about two screens at most.
+    keep_images = 6
     vendor = "openai"
     function_call_event = "response.output_item.done"
 
@@ -78,6 +84,8 @@ class OpenAIRealtimeBackend:
         self._lock = asyncio.Lock()
         self._images: list[str] = []
         self._crops_since_full = 0
+        self._crop_area = 0
+        self._full_area = 0
         self._seq = 0
         self.frames_sent = 0
         self.reconnects = 0
@@ -123,7 +131,7 @@ class OpenAIRealtimeBackend:
         self._ws = await self._cm.__aenter__()
         await self._send(self.session_update(system, tools))
         self._images.clear()
-        self._crops_since_full = 0
+        self._crops_since_full = self._crop_area = 0
         self.prefers_crops = False  # no full screen in the new conversation yet
 
     async def _send(self, payload: dict) -> None:
@@ -143,14 +151,23 @@ class OpenAIRealtimeBackend:
         return {"type": "input_image", "image_url": f"data:{frame.mime};base64,{frame.b64()}"}
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        crop = "crop" in frame.meta
+        return await self.send_regions([(frame, note)])
+
+    async def send_regions(self, parts: Sequence[tuple[Frame, str]]) -> bool:
+        """One conversation item: a whole screen, or the changed regions of
+        one moment, each with the note that places it."""
+        if not parts:
+            return False
+        crop = "crop" in parts[0][0].meta
         if crop and (not self._images or not self.prefers_crops):
             return False
         self._seq += 1
         item_id = f"img_{self._seq:06d}"
-        content = [self.image_content(frame)]
-        if note:
-            content.insert(0, {"type": "input_text", "text": note})
+        content: list[dict[str, Any]] = []
+        for frame, note in parts:
+            if note:
+                content.append({"type": "input_text", "text": note})
+            content.append(self.image_content(frame))
         await self._send(
             {
                 "type": "conversation.item.create",
@@ -165,8 +182,12 @@ class OpenAIRealtimeBackend:
             await self._send({"type": "conversation.item.delete", "item_id": self._images[index]})
             self._images.pop(index)
         self._images.append(item_id)
+        area = sum(frame.width * frame.height for frame, _ in parts)
         self._crops_since_full = self._crops_since_full + 1 if crop else 0
-        self.prefers_crops = self._crops_since_full + 1 < self.keep_images
+        self._crop_area = self._crop_area + area if crop else 0
+        if not crop:
+            self._full_area = area
+        self.prefers_crops = self._crops_since_full + 1 < self.keep_images and self._crop_area < self._full_area
         self.frames_sent += 1
         return True
 

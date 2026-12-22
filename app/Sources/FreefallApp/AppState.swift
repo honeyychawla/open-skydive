@@ -347,6 +347,11 @@ final class AppState: ObservableObject {
         }
     }
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
+    /// The safety check picked in Settings > Models (LiveChoices), "" = automatic.
+    @Published var safetyChecker: String { didSet { defaults.set(safetyChecker, forKey: "safetyChecker") } }
+    /// A Live session ends by itself at this cost and after this much silence; 0 = never.
+    @Published var liveMaxUSD: Double { didSet { defaults.set(liveMaxUSD, forKey: "liveMaxUSD") } }
+    @Published var liveIdleMinutes: Int { didSet { defaults.set(liveIdleMinutes, forKey: "liveIdleMinutes") } }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
@@ -508,6 +513,9 @@ final class AppState: ObservableObject {
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        safetyChecker = LiveChoices.checker(d.string(forKey: "safetyChecker") ?? "").id
+        liveMaxUSD = d.object(forKey: "liveMaxUSD") as? Double ?? LiveChoices.defaultMaxUSD
+        liveIdleMinutes = d.object(forKey: "liveIdleMinutes") as? Int ?? LiveChoices.defaultIdleMinutes
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
@@ -550,7 +558,42 @@ final class AppState: ObservableObject {
     /// The voice is set to stay on this Mac: the Whisper server or a speech
     /// model downloaded in Settings > Voice. Live, which streams the mic, stays off.
     var voiceKeptLocal: Bool { voiceLocal || !speechModel.isEmpty }
-    var brainArguments: [String] { BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments }
+    var brainArguments: [String] {
+        BrainLaunch.Voice(local: voiceLocal, language: voiceLanguage, model: speechModel).serveArguments
+            + LiveChoices.serveArguments(checker: safetyChecker, maxUSD: liveMaxUSD, idleMinutes: liveIdleMinutes)
+    }
+
+    /// Another live voice or safety check: Live ends (its model is not the
+    /// chosen one any more), then our brain restarts with the choice and its
+    /// key. A company the user has not accepted yet is asked about first
+    /// (`disclosureAccepted` in connect, `setLive`).
+    func setLiveProvider(_ spec: String) {
+        if live { endLive(notify: true) }
+        liveProvider = LiveProviders.forApp(spec)
+        brainSettingsChanged()
+    }
+
+    private var limitsWork: DispatchWorkItem?
+
+    /// A limit changed: our brain restarts with it, once the clicks on the
+    /// stepper are over and not for each of them. A Live session that is
+    /// open goes on with its own limits; the new ones wait for its end.
+    func liveLimitsChanged() {
+        limitsWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.live else { return }
+            self.limitsWork = nil
+            self.brainSettingsChanged()
+        }
+        limitsWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    func setSafetyChecker(_ spec: String) {
+        if live { endLive(notify: true) }
+        safetyChecker = LiveChoices.checker(spec).id
+        brainSettingsChanged()
+    }
 
     /// What the connected brain says about its speech-to-text
     /// (`session.created.voice_local`); nil before it says so or for an older brain.
@@ -598,6 +641,7 @@ final class AppState: ObservableObject {
     /// brain the app starts will read (environment, then its config file).
     var deciderSpec: String? {
         if let reported = brainReportsDecider { return reported }
+        if !safetyChecker.isEmpty { return safetyChecker }
         return Disclosure.deciderSpec(env: ProcessInfo.processInfo.environment, configText: brainConfigText)
     }
 
@@ -683,7 +727,8 @@ final class AppState: ObservableObject {
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider),
+                                     checker: safetyChecker)
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -999,8 +1044,13 @@ final class AppState: ObservableObject {
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
-            if !l.on && self.live { self.endLive(notify: false) }
+            self.liveDetail = LiveChoices.detail(l)
+            if !l.on && self.live {
+                self.endLive(notify: false)
+                // It ended by itself (a limit, a lost connection, no key):
+                // say why where the user looks, not only in the popover.
+                if let why = l.error { self.showProblem(why) }
+            }
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
@@ -1339,6 +1389,7 @@ final class AppState: ObservableObject {
         if notify { session?.stopLive() }
         overlay.model.setMicLevel(0)
         overlay.model.set(state: .idle)
+        if limitsWork != nil { liveLimitsChanged() }  // changed during this session
     }
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.

@@ -261,9 +261,9 @@ public final class ClientSession {
 
     /// What this client tells the brain it can do.
     var capabilities: [String] {
-        var c = Freefall.capabilities
+        var c = Freefall.capabilities + ["live.cost"]
         if overlay != nil {
-            c.append("draw")
+            c += ["draw", "numbers"]
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
         }
         return c
@@ -953,6 +953,13 @@ public final class ClientSession {
             if let l = try? env.payload(LiveState.self) {
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
+                // A cost update every few seconds is not a change of state:
+                // setting the state again would drop a confirmation the user
+                // is still reading (BuddyModel.set answers it with no).
+                if l.on && l.cost_usd != nil {
+                    events.liveState(l)
+                    return
+                }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -965,7 +972,10 @@ public final class ClientSession {
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
                 if a.interrupted == true { voice.flush() }
-                if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
+                // Not while a confirmation is open: leaving that state answers
+                // it with no, and "mm-hm" or an echo must not. A spoken no
+                // comes from the brain.
+                if a.who == "user", a.active, !busy, overlay?.model.confirm == nil { overlay?.model.set(state: .listening) }
                 events.liveActivity(a)
             }
         case EventType.clockReport:
@@ -1010,6 +1020,8 @@ public final class ClientSession {
 
     /// The pill waits the shorter of the brain's countdown and Settings.
     /// A missing or nonsense value falls back to the 10 s cap.
+    static let liveConfirmSeconds = 30.0
+
     static func confirmWait(requested: Double, limit: Double) -> Double {
         let cap = limit.isFinite && limit > 0 ? limit : 10
         let asked = requested.isFinite && requested > 0 ? requested : cap
@@ -1018,8 +1030,11 @@ public final class ClientSession {
 
     func confirm(_ r: ConfirmRequest) {
         if let o = overlay {
+            // In Live the user is talking, not looking: the voice first has to
+            // tell them that a button is waiting.
+            let limit = live == nil ? confirmCountdown : max(confirmCountdown, Self.liveConfirmSeconds)
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: limit))
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
@@ -1029,6 +1044,15 @@ public final class ClientSession {
 
     func ink(_ i: InkDraw) {
         guard let o = overlay, let m = latest else { return }
+        if i.shape == "badges" {
+            // Numbers on elements ("show numbers"): one set at a time.
+            let marks = InkMark.parse(i.params).map { mark -> BuddyModel.Mark in
+                let p = m.toGlobal(mark.x, mark.y)
+                return BuddyModel.Mark(point: CGPoint(x: p.x, y: p.y), text: mark.text)
+            }
+            o.model.setBadges(marks, seconds: Double(i.ttl_ms ?? 1200) / 1000, clip: inkClip(m))
+            return
+        }
         let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
         let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
         let h = i.params["h"]?.double ?? w

@@ -80,10 +80,22 @@ public final class BuddyModel: ObservableObject {
         /// points); nil draws anywhere.
         public var clip: [CGRect]?
         public var fade: Double = 0.8
+        /// Shape "badges": the numbers on elements.
+        public var marks: [Mark] = []
 
         public func opacity(at t: Double) -> Double {
             guard fade > 0 else { return t < until ? 1 : 0 }
             return max(0, min(1, (until - t) / fade))
+        }
+    }
+
+    /// A number at the top left of an element, global points.
+    public struct Mark: Equatable {
+        public var point: CGPoint
+        public var text: String
+        public init(point: CGPoint, text: String) {
+            self.point = point
+            self.text = text
         }
     }
 
@@ -225,6 +237,16 @@ public final class BuddyModel: ObservableObject {
     public func draw(_ i: Ink) {
         ink.append(i)
         if ink.count > 24 { ink.removeFirst(ink.count - 24) }
+    }
+
+    /// The numbers of "show numbers": a new set replaces the last one, an
+    /// empty one removes it. Esc (`clearInk`) removes them too.
+    public func setBadges(_ marks: [Mark], seconds: Double, clip: [CGRect]?) {
+        ink.removeAll { $0.shape == "badges" }
+        guard !marks.isEmpty else { return }
+        var i = Ink(shape: "badges", rect: .zero, color: Theme.Palette.canopy, until: Self.now + seconds, clip: clip)
+        i.marks = marks
+        ink.append(i)
     }
 
     /// `clear`, and Esc: every drawing goes at once.

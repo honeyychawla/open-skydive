@@ -33,6 +33,7 @@ DEFAULT_BASE_URL = "https://dashscope-intl.aliyuncs.com/api-ws/v1"
 class QwenOmniBackend(OpenAIRealtimeBackend):
     max_fps = 1.0
     audio_rate = 16_000
+    crop_fps = 0.0
     prefers_crops = False
     vendor = "qwen"
     function_call_event = "response.function_call_arguments.done"

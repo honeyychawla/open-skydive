@@ -179,6 +179,11 @@ def sends_keys(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
+# How long a send of the job before still counts for the same send again
+# (Brain.recall_sends).
+RECALL_SENDS_S = 120.0
+
+
 @dataclass
 class BrainConfig:
     max_turns: int = 6
@@ -675,6 +680,11 @@ class Brain:
         # one turn (public #95). `what` is the line, where it landed and the
         # text typed before it.
         self._sent: list[tuple[int, tuple[str, str, str]]] = []
+        self._sent_t = float("-inf")  # when the last of them went out
+        self._sent_before: set[tuple[str, str, str]] = set()  # by the job before (recall_sends)
+        # The line on its way to the client and what it sends (or None). Still
+        # set when the job was cancelled before the answer came.
+        self.in_flight: tuple[str, tuple[str, str, str] | None] | None = None
         self._typed = ""  # text typed since the last Return or send
         self._typed_since_click = ""  # text typed, outside a known search field, since the last click
         self._focus_at: dict[int, list[dict]] = {}  # what had focus when each streamed line was planned
@@ -1628,8 +1638,8 @@ class Brain:
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
-            res = await self.executor.execute(
-                replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
+            res = await self._execute(
+                replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame, sends
             )
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
@@ -1661,7 +1671,7 @@ class Brain:
             elif refocus_error := await self._still_in_front(cmd):
                 res = ExecResult(cmd, error=refocus_error)
             else:
-                res = await self.executor.execute(cmd, frame)
+                res = await self._execute(cmd, frame, sends)
                 if res.error == STOPPED_BEFORE_SEND:
                     self._skip_stopped(cmd, timing, held)
                     return
@@ -1692,6 +1702,7 @@ class Brain:
             self._note_typed(cmd, focused, sends is not None)
             if sends is not None:
                 self._sent.append((self._turn_no, sends))
+                self._sent_t = self.clock.now()
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1721,6 +1732,12 @@ class Brain:
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
             self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
+
+    async def _execute(self, cmd: Command, frame: Frame, sends: tuple[str, str, str] | None) -> ExecResult:
+        self.in_flight = (cmd.as_written, sends)
+        res = await self.executor.execute(cmd, frame)
+        self.in_flight = None  # not in a finally: a cancelled line may have gone out
+        return res
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
         # A release counts too: a declined `release mouse` lets go where the
@@ -2349,10 +2366,21 @@ class Brain:
         where = " ".join(element_describe(e) for e in els if isinstance(e, dict))
         return norm_send(how), norm_send(f"{app}: {where}"), norm_send(typed)
 
+    def recall_sends(self, earlier: "Brain", within_s: float = RECALL_SENDS_S) -> None:
+        """A request spoken right after another job is its own task, so it
+        may send. Only the very same message to the same place asks: the
+        model that misreads "and tell me when she answers" sends it twice."""
+        if self.clock.now() - earlier._sent_t <= within_s:
+            self._sent_before = {key for _, key in earlier._sent} | earlier._sent_before
+
     def carry_sends(self, earlier: "Brain") -> None:
-        """A routine that hands off to the planner gets a new brain: the
-        sends the routine ran count as sent in an earlier turn."""
+        """A routine that hands off to the planner, and a spoken correction
+        that replaces a job, get a new brain: the sends that already ran count
+        as sent in an earlier turn."""
         self._sent = [(0, key) for _, key in earlier._sent] + self._sent
+        if earlier.in_flight is not None and earlier.in_flight[1] is not None:
+            # Stopped while it was on its way: it may well have gone out.
+            self._sent.insert(0, (0, earlier.in_flight[1]))
 
     def _resend_verdict(self, cmd: Command, v: Verdict, sends: tuple[str, str, str] | None) -> Verdict:
         """A send asks the user first, even with confirmations off, when an
@@ -2364,9 +2392,12 @@ class Brain:
             return v
         earlier = [t for t, _ in self._sent if t < self._turn_no]
         same = [t for t, key in self._sent if key == sends]
-        if not earlier and not same:
+        before = sends in self._sent_before
+        if not earlier and not same and not before:
             return v
-        if same:
+        if before and not same:
+            reason = "sends again: the same message to the same place was sent just before this request"
+        elif same:
             reason = f"sends again: the same message to the same place was already sent in turn {same[0]}"
         else:
             reason = f"sends again: a message was already sent in turn {earlier[0]} of this task"

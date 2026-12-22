@@ -158,6 +158,10 @@ struct InkLayer: View {
                     Self.arrow(&c, from: r.origin, to: CGPoint(x: e.x - origin.x, y: e.y - origin.y), color: ink.color)
                 case "label":
                     Self.label(&c, ink.text ?? "", near: r, size: size, color: ink.color)
+                case "badges":
+                    for m in ink.marks {
+                        Self.badge(&c, m.text, at: CGPoint(x: m.point.x - origin.x, y: m.point.y - origin.y), color: ink.color)
+                    }
                 case "text":
                     c.draw(c.resolve(Text(ink.text ?? "").font(Theme.Typography.headline).foregroundColor(ink.color)),
                            at: CGPoint(x: r.midX, y: r.midY))
@@ -185,6 +189,17 @@ struct InkLayer: View {
     }
 
     /// A bubble below the target (above it near the bottom edge), kept on screen.
+    /// A small number over the top left corner of an element.
+    static func badge(_ c: inout GraphicsContext, _ text: String, at p: CGPoint, color: Color) {
+        let t = c.resolve(Text(text).font(.system(size: 11, weight: .bold)).foregroundColor(.white))
+        let m = t.measure(in: CGSize(width: 60, height: 30))
+        let box = CGRect(x: max(0, p.x - 4), y: max(0, p.y - 4), width: max(18, m.width + 8), height: m.height + 4)
+        let shape = Path(roundedRect: box, cornerRadius: 4)
+        c.fill(shape, with: .color(.black.opacity(0.85)))
+        c.stroke(shape, with: .color(color), lineWidth: 1)
+        c.draw(t, at: CGPoint(x: box.midX, y: box.midY))
+    }
+
     static func label(_ c: inout GraphicsContext, _ text: String, near r: CGRect, size: CGSize, color: Color) {
         guard !text.isEmpty else { return }
         let t = c.resolve(Text(text).font(Theme.Typography.headline).foregroundColor(.white))

@@ -998,8 +998,14 @@ def test_no_reconnect_after_a_safety_end_and_never_in_a_loop(monkeypatch, reason
         s, _, _ = session(monkeypatch, 'done "x"\n', servers=pool)
         await s.live_start()
         await until(lambda: s.live is None)
+
+        def ends():
+            return [d for k, d in s.events if k == "live.state" and not d["on"]]
+
+        await until(ends)  # said once the old connection has closed
+        await asyncio.sleep(0.1)  # and said only once
         used = sum(bool(server.sent) for server in pool)
-        off = [d for k, d in s.events if k == "live.state" and not d["on"]]
+        off = ends()
         await s.close()
         return used, off
 
